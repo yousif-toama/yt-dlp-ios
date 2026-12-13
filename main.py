@@ -51,6 +51,9 @@ def build_options(output_dir, is_youtube):
         # Chunked requests keep a stall or a mid-download rejection to one 10 MB retry rather
         # than the whole file.
         'http_chunk_size': 10485760,
+        # HLS and DASH formats arrive as hundreds of few-second segments, which yt-dlp otherwise
+        # fetches one at a time. Plain https formats are unaffected.
+        'concurrent_fragment_downloads': 4,
         'fragment_retries': 10,
         'ignoreerrors': 'only_download',
         'merge_output_format': 'mkv',

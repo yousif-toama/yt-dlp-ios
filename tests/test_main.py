@@ -1,10 +1,12 @@
 """main.py: the options it hands yt-dlp, and the files it reports after a real download."""
 
+import contextlib
 import functools
 import http.server
 import shutil
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -86,12 +88,55 @@ def served_video(tmp_path):
         ],
         check=True,
     )
-    handler = functools.partial(QuietHandler, directory=str(root))
+    with serve(root, QuietHandler) as base_url:
+        yield f'{base_url}/clip.mp4'
+
+
+@pytest.fixture
+def served_hls(tmp_path):
+    """A four-second clip served over HTTP as an HLS playlist of eight segments."""
+    if shutil.which('ffmpeg') is None:
+        pytest.skip('needs ffmpeg')
+    root = tmp_path / 'served'
+    root.mkdir()
+    subprocess.run(
+        [
+            'ffmpeg',
+            '-loglevel',
+            'error',
+            '-f',
+            'lavfi',
+            '-i',
+            'testsrc=duration=4:size=64x64:rate=10',
+            '-pix_fmt',
+            'yuv420p',
+            '-g',
+            '5',
+            '-hls_time',
+            '0.5',
+            '-hls_list_size',
+            '0',
+            '-hls_playlist_type',
+            'vod',
+            str(root / 'clip.m3u8'),
+        ],
+        check=True,
+    )
+    SegmentCountingHandler.in_flight = 0
+    SegmentCountingHandler.most_in_flight = 0
+    with serve(root, SegmentCountingHandler) as base_url:
+        yield f'{base_url}/clip.m3u8'
+
+
+@contextlib.contextmanager
+def serve(root, handler_class):
+    """Serve ``root`` over HTTP on a free local port, yielding its base URL."""
+    handler = functools.partial(handler_class, directory=str(root))
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f'http://127.0.0.1:{server.server_port}/clip.mp4'
+        yield f'http://127.0.0.1:{server.server_port}'
     finally:
         server.shutdown()
         server.server_close()
@@ -100,6 +145,30 @@ def served_video(tmp_path):
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):  # noqa: A002 - the base class names it `format`
         pass
+
+
+class SegmentCountingHandler(QuietHandler):
+    """Records the most segment requests that were ever being served at once."""
+
+    lock = threading.Lock()
+    in_flight = 0
+    most_in_flight = 0
+
+    def do_GET(self):
+        if not self.path.endswith('.ts'):
+            super().do_GET()
+            return
+        cls = SegmentCountingHandler
+        with cls.lock:
+            cls.in_flight += 1
+            cls.most_in_flight = max(cls.most_in_flight, cls.in_flight)
+        try:
+            # Holds each segment open long enough for concurrent requests to overlap.
+            time.sleep(0.2)
+            super().do_GET()
+        finally:
+            with cls.lock:
+                cls.in_flight -= 1
 
 
 def test_download_reports_the_file_it_wrote(served_video, tmp_path):
@@ -113,6 +182,32 @@ def test_download_reports_the_file_it_wrote(served_video, tmp_path):
     assert paths[0].endswith('.mkv')
     assert 'older' not in paths[0]
     assert (output / paths[0]).stat().st_size > 0
+
+
+def test_hls_segments_download_in_parallel_into_one_intact_file(served_hls, tmp_path):
+    paths = main.download_video_with_library(served_hls, str(tmp_path), is_youtube=False)
+
+    assert len(paths) == 1
+    assert SegmentCountingHandler.most_in_flight > 1
+    probe = subprocess.run(
+        [
+            'ffprobe',
+            '-v',
+            'error',
+            '-count_frames',
+            '-select_streams',
+            'v:0',
+            '-show_entries',
+            'stream=nb_read_frames',
+            '-of',
+            'csv=p=0',
+            paths[0],
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert int(probe.stdout) == 40
 
 
 def test_a_failed_download_reports_nothing(tmp_path, capsys):
